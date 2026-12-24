@@ -134,7 +134,7 @@ jobs:
           $vcEnvironment = & $env:ComSpec /d /c $command
           if ($LASTEXITCODE -ne 0) { throw 'vcvarsall failed to initialize the pinned toolchain.' }
           foreach ($entry in $vcEnvironment) {
-            if ($entry -match '^(PATH|INCLUDE|LIB|LIBPATH|VCToolsVersion|WindowsSDKVersion|VSCMD_ARG_HOST_ARCH|VSCMD_ARG_TGT_ARCH)=(.*)$') {
+            if ($entry -match '^(PATH|INCLUDE|LIB|LIBPATH|VCToolsVersion|WindowsSDKVersion|WindowsSdkDir|VSCMD_ARG_HOST_ARCH|VSCMD_ARG_TGT_ARCH)=(.*)$') {
               [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
             }
           }
@@ -175,11 +175,59 @@ jobs:
           cmake --build vs-probe --config Release --parallel 2
           & './vs-probe/Release/cps_sdk_probe.exe'
 
-          # Validate the effective SDK header in the native shell and exercise Ninja independently.
-          $includes = @(cl /nologo /showIncludes /c probe.cpp)
-          if (-not ($includes | Select-String '(?i)[\\/]Include[\\/]10\.0\.26100\.0[\\/]um[\\/]windows\.h\b')) {
-            throw 'The selected compiler did not consume the audited Windows SDK headers.'
+          # Prove the header used by this direct cl invocation, independently of VS and Ninja.
+          $sdkRoot = [string]$env:WindowsSdkDir
+          if (![IO.Path]::IsPathFullyQualified($sdkRoot) -or !(Test-Path -LiteralPath $sdkRoot -PathType Container)) {
+            throw 'SDK_PATH_MISMATCH detected_sdk=unknown'
           }
+          $expectedHeader = [IO.Path]::GetFullPath((Join-Path $sdkRoot 'Include\10.0.26100.0\um\windows.h'))
+          if (!(Test-Path -LiteralPath $expectedHeader -PathType Leaf)) { throw 'SDK_PATH_MISMATCH detected_sdk=unknown' }
+
+          $reportBase = Join-Path $env:TEMP ("sdk-probe-" + [guid]::NewGuid().ToString('N'))
+          $reportPath = "$reportBase.json"
+          $sourcePath = [IO.Path]::GetFullPath((Join-Path $root 'probe.cpp'))
+          $started = [DateTime]::UtcNow
+          $nativeErrorPreference = $PSNativeCommandUseErrorActionPreference
+          try {
+            $PSNativeCommandUseErrorActionPreference = $false
+            cl /nologo /c /sourceDependencies $reportPath "/Fo$reportBase.obj" $sourcePath *> $null
+            if ($LASTEXITCODE -ne 0) { throw 'Nonzero compiler exit.' }
+          } catch {
+            throw 'COMPILER_FAILURE detected_sdk=unknown'
+          } finally {
+            $PSNativeCommandUseErrorActionPreference = $nativeErrorPreference
+          }
+          if (!(Test-Path -LiteralPath $reportPath -PathType Leaf)) { throw 'DEPENDENCY_REPORT_MISSING detected_sdk=unknown' }
+          try {
+            $reportFile = Get-Item -LiteralPath $reportPath
+            if ($reportFile.Length -le 0 -or $reportFile.LastWriteTimeUtc -lt $started.AddSeconds(-2) -or
+                ($reportFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid report file.' }
+            $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
+            if ($report -isnot [Collections.IDictionary] -or $report.Version -isnot [string] -or $report.Version -notmatch '^1\.\d+$' -or
+                $report.Data -isnot [Collections.IDictionary] -or $report.Data.Source -isnot [string] -or
+                ![IO.Path]::IsPathFullyQualified($report.Data.Source) -or
+                ![StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetFullPath($report.Data.Source), $sourcePath) -or
+                $report.Data.Includes -isnot [array]) { throw 'Invalid report structure.' }
+
+            $windowsHeaders = @(
+              foreach ($include in $report.Data.Includes) {
+                if ($include -isnot [string] -or ![IO.Path]::IsPathFullyQualified($include)) { throw 'Invalid include path.' }
+                $absolute = [IO.Path]::GetFullPath($include)
+                if ([StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetFileName($absolute), 'windows.h')) { $absolute }
+              }
+            )
+          } catch {
+            throw 'DEPENDENCY_REPORT_INVALID detected_sdk=unknown'
+          }
+          if ($windowsHeaders.Count -eq 0) { throw 'WINDOWS_HEADER_MISSING detected_sdk=unknown' }
+          foreach ($header in $windowsHeaders) {
+            if (![StringComparer]::OrdinalIgnoreCase.Equals($header, $expectedHeader)) {
+              $detected = 'unknown'
+              if ($header -match '(?i)[\\/]Include[\\/](\d{1,5}(?:\.\d{1,5}){3})[\\/]um[\\/]windows\.h$') { $detected = $Matches[1] }
+              throw "SDK_PATH_MISMATCH detected_sdk=$detected"
+            }
+          }
+          Write-Host 'SDK_PATH_MATCH detected_sdk=10.0.26100.0 evidence=direct_cl'
           cmake -S . -B ninja-probe -G Ninja -DCMAKE_CXX_COMPILER=cl
           cmake --build ninja-probe --parallel 2
           & './ninja-probe/cps_sdk_probe.exe'

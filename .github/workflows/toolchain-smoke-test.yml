@@ -1,0 +1,216 @@
+# Review only. Keep outside .github/workflows.
+name: CPS RustDesk 1.5.5 toolchain smoke candidate
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: cps-rustdesk-experimental-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: c8fcee54fa301850cbe22190e0c2dc38ba4f67bf
+  HBB_COMMON: 4aa4ed26519b15ede45ca3fa5b955c687b4cd3ae
+  VCPKG_COMMIT: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+  LLVM_SHA256: 22e2f2c38be4c44db7a1e9da5e67de2a453c5b4be9cf91e139592a63877ac0a
+  RUSTUP_TOOLCHAIN: '1.75.0'
+  RUST_MANIFEST_SHA256: 49746d02e3b822a34e42afa72dbaec0c56d593edda540f0d369499b0a9551fff
+  GIT_TERMINAL_PROMPT: '0'
+  GIT_LFS_SKIP_SMUDGE: '1'
+  CARGO_BUILD_JOBS: '2'
+  CMAKE_BUILD_PARALLEL_LEVEL: '2'
+  VCPKG_DISABLE_METRICS: '1'
+
+jobs:
+  linux_bridge_smoke:
+    if: ${{ false && github.repository == 'cpslabs-tech/cps-remote' && github.ref == 'refs/heads/cps/toolchain-smoke' && github.sha == vars.CPS_SMOKE_WORKFLOW_SHA }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Verify pinned Linux toolchain and generate only the bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          capacity() {
+            local phase="$1" min_disk="$2" min_ram="$3" disk ram
+            disk=$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+            ram=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+            printf 'phase=%s disk_free_kib=%s ram_available_kib=%s\n' "$phase" "$disk" "$ram"
+            test "$disk" -ge "$((min_disk * 1024 * 1024))"
+            test "$ram" -ge "$((min_ram * 1024 * 1024))"
+          }
+          capacity initial 7 4
+          test "$(uname -m)" = x86_64
+          uname -r
+          ldd --version | sed -n '1p'
+          clang --version | sed -n '1p'
+          cmake --version | sed -n '1p'
+          ninja --version
+          libclang_entries=$(ldconfig -p)
+          grep -E 'libclang(-[0-9]+)?\.so' <<< "$libclang_entries"
+          root="$RUNNER_TEMP/cps-bridge-smoke"
+          mkdir -p "$root"
+          export CARGO_HOME="$root/cargo" RUSTUP_HOME="$root/rustup" PUB_CACHE="$root/pub"
+          curl -fsSL https://static.rust-lang.org/dist/channel-rust-1.75.0.toml -o "$root/rust.toml"
+          printf '%s  %s\n' "$RUST_MANIFEST_SHA256" "$root/rust.toml" | sha256sum --check
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --no-self-update
+          cargo --version | grep -E '^cargo 1\.75\.0 '
+          rustc --version | grep -E '^rustc 1\.75\.0 '
+          git init "$root/src"
+          cd "$root/src"
+          git -c credential.helper= fetch --depth=1 --no-tags https://github.com/rustdesk/rustdesk.git "$UPSTREAM"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$UPSTREAM"
+          test "$(git rev-parse HEAD:libs/hbb_common)" = "$HBB_COMMON"
+          git -c credential.helper= submodule update --init --depth 1 -- libs/hbb_common
+          test "$(git -C libs/hbb_common rev-parse HEAD)" = "$HBB_COMMON"
+          curl -fsSL https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.22.3-stable.tar.xz -o "$root/flutter.tar.xz"
+          printf '%s  %s\n' 9c5f70ba118b9163552144901a2efd91d40b22a68a04e67271d6a5ad936e8368 "$root/flutter.tar.xz" | sha256sum --check
+          tar -xJf "$root/flutter.tar.xz" -C "$root"
+          export PATH="$root/flutter/bin:$PATH"
+          export CI=true FLUTTER_SUPPRESS_ANALYTICS=true
+          dart --version 2>&1 | grep -E 'Dart SDK version: 3\.4\.4\b'
+          capacity before_codegen 4 3
+          cargo install cargo-expand --version '=1.0.95' --locked
+          cargo install flutter_rust_bridge_codegen --version '=1.80.1' --features uuid --locked
+          export PATH="$CARGO_HOME/bin:$PATH"
+          grep -F 'extended_text: 14.0.0' flutter/pubspec.yaml
+          sed -i 's/extended_text: 14.0.0/extended_text: 13.0.0/' flutter/pubspec.yaml
+          git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          (cd flutter && flutter pub get --enforce-lockfile)
+          files=(src/bridge_generated.rs src/bridge_generated.io.rs flutter/lib/generated_bridge.dart flutter/lib/generated_bridge.freezed.dart flutter/macos/Runner/bridge_generated.h flutter/ios/Runner/bridge_generated.h)
+          rm -f -- "${files[@]}"
+          flutter_rust_bridge_codegen --rust-input src/flutter_ffi.rs --dart-output flutter/lib/generated_bridge.dart --c-output flutter/macos/Runner/bridge_generated.h
+          cp flutter/macos/Runner/bridge_generated.h flutter/ios/Runner/bridge_generated.h
+          for path in "${files[@]}"; do test -s "$path"; done
+          capacity after_bridge 2 2
+          printf 'Bridge generated: %s expected non-empty files\n' "${#files[@]}"
+
+  windows_toolchain_smoke:
+    if: ${{ false && github.repository == 'cpslabs-tech/cps-remote' && github.ref == 'refs/heads/cps/toolchain-smoke' && github.sha == vars.CPS_SMOKE_WORKFLOW_SHA }}
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - name: Verify pinned Windows toolchain and compile a synthetic SDK probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          function Measure-SmokeCapacity($phase, $minD, $minRam) {
+            $os = Get-CimInstance Win32_OperatingSystem -Property FreePhysicalMemory
+            $disk = [math]::Round(([IO.DriveInfo]::new('D:\')).AvailableFreeSpace / 1GB, 2)
+            $ram = [math]::Round($os.FreePhysicalMemory / 1MB, 2)
+            Write-Host "phase=$phase disk_free_gib_d=$disk ram_available_gib=$ram"
+            if ($disk -lt $minD -or $ram -lt $minRam) { throw 'Insufficient runner capacity.' }
+          }
+          function Get-VerifiedFile($url, $path, $sha) {
+            Invoke-WebRequest -Uri $url -OutFile $path
+            if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $sha) { throw 'Input SHA-256 mismatch.' }
+          }
+
+          if ($env:RUNNER_ARCH -ne 'X64' -or
+              ([IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)) -ine 'D:\' -or
+              ([IO.Path]::GetPathRoot($env:RUNNER_TEMP)) -ine 'D:\') { throw 'The audited x64 D: layout is required.' }
+          Write-Host "runner_image=$env:ImageVersion"
+          Measure-SmokeCapacity initial 15 5
+          $root = Join-Path $env:RUNNER_TEMP 'cps-toolchain-smoke'
+          $env:TMP = $env:TEMP = Join-Path $root 'tmp'
+          $env:RUSTUP_HOME = Join-Path $root 'rustup'
+          $env:CARGO_HOME = Join-Path $root 'cargo'
+          $env:PUB_CACHE = Join-Path $root 'pub'
+          $env:FLUTTER_SUPPRESS_ANALYTICS = 'true'
+          New-Item -ItemType Directory -Path $root,$env:TEMP | Out-Null
+          Set-Location $root
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio 2022 x64 tools unavailable.' }
+          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation -DevCmdArguments '-vcvars_ver=14.44 -winsdk=10.0.26100.0'
+          if ((cmake --version | Select-Object -First 1) -ne 'cmake version 3.31.6') { throw 'CMake version differs from the probe.' }
+          if ((ninja --version) -ne '1.13.2') { throw 'Ninja version differs from the probe.' }
+          if ((python --version) -ne 'Python 3.12.10') { throw 'Python version differs from the probe.' }
+
+          @'
+          #include <windows.h>
+          #if !defined(_M_X64) || _MSC_FULL_VER != 194435207
+          #error Unexpected MSVC target or compiler build
+          #endif
+          int main() { return GetCurrentProcessId() == 0; }
+          '@ | Set-Content probe.cpp -Encoding ascii
+          @'
+          cmake_minimum_required(VERSION 3.27)
+          project(cps_sdk_probe LANGUAGES CXX)
+          add_executable(cps_sdk_probe probe.cpp)
+          target_link_libraries(cps_sdk_probe PRIVATE kernel32)
+          '@ | Set-Content CMakeLists.txt -Encoding ascii
+          cmake -S . -B vs-probe -G 'Visual Studio 17 2022' -A 'x64,version=10.0.26100.0' -T 'version=14.44.35207,host=x64'
+          $project = Get-Content -Raw -LiteralPath 'vs-probe/cps_sdk_probe.vcxproj'
+          if ($project -notmatch '<WindowsTargetPlatformVersion>10\.0\.26100\.0</WindowsTargetPlatformVersion>') {
+            throw 'CMake did not select the audited Windows SDK.'
+          }
+          cmake --build vs-probe --config Release --parallel 2
+          & './vs-probe/Release/cps_sdk_probe.exe'
+
+          # Validate the effective SDK header in the native shell and exercise Ninja independently.
+          $includes = @(cl /nologo /showIncludes /c probe.cpp)
+          if (-not ($includes | Select-String '(?i)[\\/]Include[\\/]10\.0\.26100\.0[\\/]um[\\/]windows\.h\b')) {
+            throw 'The selected compiler did not consume the audited Windows SDK headers.'
+          }
+          cmake -S . -B ninja-probe -G Ninja -DCMAKE_CXX_COMPILER=cl
+          cmake --build ninja-probe --parallel 2
+          & './ninja-probe/cps_sdk_probe.exe'
+          Write-Host 'MSVC 14.44.35207 / Windows SDK 10.0.26100.0 x64 compiled and linked via VS and Ninja.'
+
+          Get-VerifiedFile 'https://static.rust-lang.org/dist/channel-rust-1.75.0.toml' "$root\rust.toml" $env:RUST_MANIFEST_SHA256
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target x86_64-pc-windows-msvc --no-self-update
+          $rustVersion = rustc -vV | Out-String
+          if ($rustVersion -notmatch '(?m)^release: 1\.75\.0\s*$' -or $rustVersion -notmatch '(?m)^host: x86_64-pc-windows-msvc\s*$' -or
+              (cargo --version) -notmatch '^cargo 1\.75\.0 ') { throw 'Rust/Cargo version or host mismatch.' }
+          cargo new --offline --vcs none rust-probe
+          cargo check --offline --manifest-path rust-probe/Cargo.toml --target x86_64-pc-windows-msvc
+
+          Get-VerifiedFile 'https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.24.5-stable.zip' "$root\flutter.zip" 'b8a7485acd3c6fb23a76b7ac09f89e8d93d62fbff7147c6f5f8c5686d949eeac'
+          Expand-Archive "$root\flutter.zip" -DestinationPath $root
+          $env:Path = "$root\flutter\bin;$env:Path"
+          $flutter = flutter --version --machine | ConvertFrom-Json
+          if ($flutter.frameworkVersion -ne '3.24.5' -or $flutter.dartSdkVersion -ne '3.5.4') { throw 'Flutter or Dart version mismatch.' }
+          $dartVersion = dart --version 2>&1 | Out-String
+          if ($dartVersion -notmatch 'Dart SDK version: 3\.5\.4\b') { throw 'Dart executable version mismatch.' }
+          Measure-SmokeCapacity after_flutter 8 4
+
+          Get-VerifiedFile 'https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.6/LLVM-15.0.6-win64.exe' "$root\llvm.exe" $env:LLVM_SHA256
+          7z x "$root\llvm.exe" "-o$root\llvm" -y | Out-Null
+          $env:LIBCLANG_PATH = "$root\llvm\bin"
+          if (!(Test-Path "$env:LIBCLANG_PATH\libclang.dll" -PathType Leaf)) { throw 'Expected LLVM extraction layout was not found.' }
+          if ((& "$env:LIBCLANG_PATH\clang.exe" --version | Select-Object -First 1) -notmatch '^clang version 15\.0\.6\b') {
+            throw 'Clang version mismatch.'
+          }
+          $loadLibclang = @'
+          import ctypes, os
+          from pathlib import Path
+          root = Path(os.environ["LIBCLANG_PATH"])
+          with os.add_dll_directory(str(root)):
+              lib = ctypes.CDLL(str(root / "libclang.dll"))
+              lib.clang_createIndex.argtypes = [ctypes.c_int, ctypes.c_int]
+              lib.clang_createIndex.restype = ctypes.c_void_p
+              lib.clang_disposeIndex.argtypes = [ctypes.c_void_p]
+              lib.clang_disposeIndex.restype = None
+              index = lib.clang_createIndex(0, 0)
+              if not index:
+                  raise RuntimeError("libclang could not create an index")
+              lib.clang_disposeIndex(index)
+          print("libclang loaded in x64 Python and created an index")
+          '@
+          $loadLibclang | python -B -
+
+          $vcpkg = Join-Path $root 'vcpkg'
+          git init $vcpkg
+          git -C $vcpkg -c credential.helper= fetch --depth=1 --no-tags https://github.com/microsoft/vcpkg.git $env:VCPKG_COMMIT
+          if ((git -C $vcpkg rev-parse FETCH_HEAD) -ne $env:VCPKG_COMMIT) { throw 'Vcpkg source revision mismatch.' }
+          git -C $vcpkg cat-file -e 'FETCH_HEAD:triplets/x64-windows-static.cmake'
+          Get-VerifiedFile 'https://github.com/microsoft/vcpkg-tool/releases/download/2026-07-27/vcpkg.exe' "$vcpkg\vcpkg.exe" '13b8175e99a884c5ad34249218754b45541a1a63f216e92603aee57a285ac741'
+          & "$vcpkg\vcpkg.exe" version
+          Measure-SmokeCapacity final 5 3

@@ -149,8 +149,15 @@ jobs:
 
           @'
           #include <windows.h>
-          #if !defined(_M_X64) || _MSC_FULL_VER != 194435207
-          #error Unexpected MSVC target or compiler build
+          #define CPS_STRINGIFY_IMPL(value) #value
+          #define CPS_STRINGIFY(value) CPS_STRINGIFY_IMPL(value)
+          #pragma message("_MSC_VER=" CPS_STRINGIFY(_MSC_VER) " _MSC_FULL_VER=" CPS_STRINGIFY(_MSC_FULL_VER) " _MSC_BUILD=" CPS_STRINGIFY(_MSC_BUILD))
+          #pragma message("_M_X64=" CPS_STRINGIFY(_M_X64) " _M_AMD64=" CPS_STRINGIFY(_M_AMD64))
+          #if _M_X64 != 100 || _M_AMD64 != 100 || defined(_M_ARM64EC)
+          #error Expected native MSVC x64 target
+          #endif
+          #if _MSC_VER != 1944 || _MSC_FULL_VER != 194435230 || !defined(_MSC_BUILD) || _MSC_BUILD != 0
+          #error Expected MSVC compiler 19.44.35230.0
           #endif
           int main() { return GetCurrentProcessId() == 0; }
           '@ | Set-Content probe.cpp -Encoding ascii

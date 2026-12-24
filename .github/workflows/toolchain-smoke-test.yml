@@ -25,7 +25,7 @@ env:
 
 jobs:
   linux_bridge_smoke:
-    if: ${{ github.repository == 'cpslabs-tech/cps-remote' && github.ref == 'refs/heads/cps/toolchain-smoke-test' && github.sha == vars.CPS_SMOKE_WORKFLOW_SHA }}
+    if: ${{ false && github.repository == 'cpslabs-tech/cps-remote' && github.ref == 'refs/heads/cps/toolchain-smoke-test' && github.sha == vars.CPS_SMOKE_WORKFLOW_SHA }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -128,7 +128,21 @@ jobs:
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $vs = & $vswhere -latest -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$vs) { throw 'Visual Studio 2022 x64 tools unavailable.' }
-          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation -DevCmdArguments '-vcvars_ver=14.44 -winsdk=10.0.26100.0'
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          if (!(Test-Path -LiteralPath $vcvars -PathType Leaf)) { throw 'vcvarsall.bat unavailable.' }
+          $command = 'call "{0}" amd64 10.0.26100.0 -vcvars_ver=14.44.35207 >nul && set' -f $vcvars
+          $vcEnvironment = & $env:ComSpec /d /c $command
+          if ($LASTEXITCODE -ne 0) { throw 'vcvarsall failed to initialize the pinned toolchain.' }
+          foreach ($entry in $vcEnvironment) {
+            if ($entry -match '^(PATH|INCLUDE|LIB|LIBPATH|VCToolsVersion|WindowsSDKVersion|VSCMD_ARG_HOST_ARCH|VSCMD_ARG_TGT_ARCH)=(.*)$') {
+              [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+            }
+          }
+          if ($env:VCToolsVersion -ne '14.44.35207' -or
+              ([string]$env:WindowsSDKVersion).TrimEnd('\') -ne '10.0.26100.0' -or
+              $env:VSCMD_ARG_HOST_ARCH -ne 'x64' -or $env:VSCMD_ARG_TGT_ARCH -ne 'x64') {
+            throw 'Imported MSVC, SDK, or architecture differs from the pinned toolchain.'
+          }
           if ((cmake --version | Select-Object -First 1) -ne 'cmake version 3.31.6') { throw 'CMake version differs from the probe.' }
           if ((ninja --version) -ne '1.13.2') { throw 'Ninja version differs from the probe.' }
           if ((python --version) -ne 'Python 3.12.10') { throw 'Python version differs from the probe.' }

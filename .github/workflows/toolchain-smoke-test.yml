@@ -25,7 +25,7 @@ env:
 
 jobs:
   linux_bridge_smoke:
-    if: ${{ false && github.repository == 'cpslabs-tech/cps-remote' && github.ref == 'refs/heads/cps/toolchain-smoke' && github.sha == vars.CPS_SMOKE_WORKFLOW_SHA }}
+    if: ${{ github.repository == 'cpslabs-tech/cps-remote' && github.ref == 'refs/heads/cps/toolchain-smoke-test' && github.sha == vars.CPS_SMOKE_WORKFLOW_SHA }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -89,7 +89,7 @@ jobs:
           printf 'Bridge generated: %s expected non-empty files\n' "${#files[@]}"
 
   windows_toolchain_smoke:
-    if: ${{ false && github.repository == 'cpslabs-tech/cps-remote' && github.ref == 'refs/heads/cps/toolchain-smoke' && github.sha == vars.CPS_SMOKE_WORKFLOW_SHA }}
+    if: ${{ github.repository == 'cpslabs-tech/cps-remote' && github.ref == 'refs/heads/cps/toolchain-smoke-test' && github.sha == vars.CPS_SMOKE_WORKFLOW_SHA }}
     runs-on: windows-2022
     timeout-minutes: 25
     steps:
